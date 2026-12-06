@@ -23,8 +23,11 @@ import {
   watchAdminUser,
 } from '../lib/adminAuth';
 import {
+  approveAppointment,
   cancelAppointment,
   getDefaultMeetingLink,
+  getDoctorWhatsapp,
+  setDoctorWhatsapp,
   isAdminAccount,
   isSiteSetUp,
   listAppointments,
@@ -51,11 +54,11 @@ type Tab = 'overview' | 'appointments' | 'settings';
 type StatusFilter = 'All' | 'Confirmed' | 'Pending' | 'Completed' | 'Cancelled';
 type WhenFilter = 'Upcoming' | 'Past' | 'All dates';
 
-const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
-  Confirmed: { dot: 'bg-primary', text: 'text-primary' },
-  Pending: { dot: 'bg-amber-500', text: 'text-amber-700' },
-  Completed: { dot: 'bg-ink-mute', text: 'text-ink-soft' },
-  Cancelled: { dot: 'bg-red-500', text: 'text-red-700' },
+const STATUS_STYLE: Record<string, { dot: string; text: string; pill: string }> = {
+  Confirmed: { dot: 'bg-primary', text: 'text-primary', pill: 'bg-primary/10 border border-primary/25 text-primary' },
+  Pending: { dot: 'bg-amber-500', text: 'text-amber-700', pill: 'bg-amber-50 border border-amber-200 text-amber-700' },
+  Completed: { dot: 'bg-ink-mute', text: 'text-ink-soft', pill: 'bg-surface-soft border border-line text-ink-mute' },
+  Cancelled: { dot: 'bg-red-500', text: 'text-red-700', pill: 'bg-red-50 border border-red-200 text-red-700' },
 };
 
 const inputClass =
@@ -90,10 +93,45 @@ function formatDate(iso: string, opts: Intl.DateTimeFormatOptions): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-IN', opts);
 }
 
+function formatTimeRange(timeSlot: string): string {
+  const match = timeSlot.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!match) return timeSlot;
+  let h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  const mer = match[3].toUpperCase();
+  if (mer === 'PM' && h < 12) h += 12;
+  if (mer === 'AM' && h === 12) h = 0;
+  const endTotal = h * 60 + m + 45;
+  let eh = Math.floor(endTotal / 60) % 24;
+  const em = endTotal % 60;
+  const eMer = eh < 12 ? 'AM' : 'PM';
+  if (eh > 12) eh -= 12;
+  if (eh === 0) eh = 12;
+  return `${timeSlot} – ${eh}:${String(em).padStart(2, '0')} ${eMer}`;
+}
+
+function formatBookedAt(createdAt: unknown): string {
+  if (!createdAt) return '—';
+  const d = new Date(createdAt as string);
+  if (Number.isNaN(d.getTime())) return '—';
+  const now = new Date();
+  const isToday = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const time = d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true });
+  return isToday ? `Today, ${time}` : `${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}, ${time}`;
+}
+
 const isActive = (a: Appointment) => a.status === 'Confirmed' || a.status === 'Pending';
 
-const StatusLabel: React.FC<{ status: string }> = ({ status }) => {
+const StatusLabel: React.FC<{ status: string; pill?: boolean }> = ({ status, pill }) => {
   const style = STATUS_STYLE[status] ?? STATUS_STYLE.Pending;
+  if (pill) {
+    return (
+      <span className={`inline-flex items-center gap-1.5 text-sm font-semibold px-3 py-1 rounded-full ${style.pill}`}>
+        <span className={`w-2 h-2 rounded-full ${style.dot}`} aria-hidden />
+        {status}
+      </span>
+    );
+  }
   return (
     <span className={`inline-flex items-center gap-1.5 text-sm font-semibold ${style.text}`}>
       <span className={`w-2 h-2 rounded-full ${style.dot}`} aria-hidden />
@@ -415,32 +453,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ isOpen, onClose,
                   {filtered.length === 0 ? (
                     <p className="mt-6 text-ink-soft">No bookings match these filters.</p>
                   ) : (
-                    <ul className="mt-2 divide-y divide-line border-y border-line">
-                      {filtered.map(a => (
-                        <li key={a.id}>
-                          <button
-                            type="button"
-                            onClick={() => setSelectedId(a.id)}
-                            aria-current={selectedId === a.id ? 'true' : undefined}
-                            className={`w-full text-left py-3.5 px-3 -mx-3 grid grid-cols-[5.5rem_1fr_auto] gap-4 items-baseline rounded-md transition-colors ${
-                              selectedId === a.id ? 'bg-primary-wash' : 'hover:bg-paper-deep'
-                            }`}
-                          >
-                            <span className="text-sm text-ink">
-                              {formatDate(a.date, { day: 'numeric', month: 'short' })}
-                              <span className="block text-ink-mute">{a.timeSlot.split(' - ')[0]}</span>
-                            </span>
-                            <span className="min-w-0">
-                              <span className="block text-ink font-semibold truncate">{a.patientName}</span>
-                              <span className="block text-sm text-ink-mute truncate">
-                                {a.patientPhone} · {a.problemDescription || 'No complaint given'}
+                    <>
+                      <div className="mt-2 grid grid-cols-[5.5rem_1fr_8.5rem_6.5rem] gap-4 text-xs text-ink-mute uppercase tracking-wide border-y border-line py-2">
+                        <span>Appt. date</span>
+                        <span>Patient</span>
+                        <span className="hidden sm:block">Booked at</span>
+                        <span>Status</span>
+                      </div>
+                      <ul className="divide-y divide-line border-b border-line">
+                        {filtered.map(a => (
+                          <li key={a.id}>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedId(a.id)}
+                              aria-current={selectedId === a.id ? 'true' : undefined}
+                              className={`w-full text-left py-3.5 grid grid-cols-[5.5rem_1fr_8.5rem_6.5rem] gap-4 items-center rounded-md transition-colors ${
+                                selectedId === a.id ? 'bg-primary-wash' : 'hover:bg-paper-deep'
+                              }`}
+                            >
+                              <span className="text-sm text-ink">
+                                {formatDate(a.date, { day: 'numeric', month: 'short' })}
+                                <span className="block text-ink-mute">{a.timeSlot.split(' - ')[0]}</span>
                               </span>
-                            </span>
-                            <StatusLabel status={a.status} />
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
+                              <span className="min-w-0">
+                                <span className="block text-ink font-semibold truncate">{a.patientName}</span>
+                                <span className="block text-sm text-ink-mute truncate">{a.patientPhone}</span>
+                              </span>
+                              <span className="hidden sm:block text-xs text-ink-mute whitespace-nowrap">{formatBookedAt(a.createdAt)}</span>
+                              <StatusLabel status={a.status} />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
                   )}
                 </div>
 
@@ -593,7 +638,8 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
   };
 
   const facts: [string, React.ReactNode][] = [
-    ['When', `${formatDate(a.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}, ${a.timeSlot}`],
+    ['Date', formatDate(a.date, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })],
+    ['Time slot', formatTimeRange(a.timeSlot)],
     ['Age and gender', [a.patientAge, a.patientGender].filter(Boolean).join(' · ') || '—'],
     ['Phone', (
       <span className="flex flex-wrap gap-x-4">
@@ -620,10 +666,10 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
         </button>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h2 className="text-2xl text-ink">{a.patientName}</h2>
+            <h2 className="text-2xl text-ink break-words">{a.patientName}</h2>
             <p className="mt-1 text-sm text-ink-mute">Booking ID <span className="font-mono text-ink-soft">{a.id}</span></p>
           </div>
-          <StatusLabel status={a.status} />
+          <StatusLabel status={a.status} pill />
         </div>
       </div>
 
@@ -672,24 +718,21 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
 
         {confirmingCancel ? (
           <div className="space-y-3">
-            <label htmlFor="cancel-reason" className={labelClass}>Reason (shown to the clinic only)</label>
+            <label htmlFor="cancel-reason" className={labelClass}>Reason <span className="text-red-600">*</span></label>
             <input id="cancel-reason" type="text" value={cancelReason} onChange={e => setCancelReason(e.target.value)} placeholder="e.g. Patient asked to reschedule" className={`${inputClass} text-sm`} />
-            <div className="flex gap-3">
-              <button
-                type="button"
-                disabled={saving !== null}
-                onClick={() => run('cancel', () => cancelAppointment(a, cancelReason.trim() || 'Cancelled by clinic'), 'Booking cancelled. The time is free again.')}
-                className="inline-flex items-center gap-1.5 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
-              >
-                {saving === 'cancel' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Cancel booking
-              </button>
-              <button type="button" onClick={() => setConfirmingCancel(false)} className="text-sm text-ink-soft hover:text-ink">Keep it</button>
-            </div>
+            <button
+              type="button"
+              disabled={saving !== null || !cancelReason.trim()}
+              onClick={() => run('cancel', () => cancelAppointment(a, cancelReason.trim()), 'Booking cancelled. The time is free again.')}
+              className="inline-flex items-center gap-1.5 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
+            >
+              {saving === 'cancel' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Cancel booking
+            </button>
           </div>
         ) : (
           <div className="flex flex-wrap gap-3">
-            {isActive(a) && (
+            {a.status === 'Confirmed' && (
               <button
                 type="button"
                 disabled={saving !== null}
@@ -701,29 +744,20 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
               </button>
             )}
             {a.status === 'Pending' && (
-              <button
-                type="button"
-                disabled={saving !== null}
-                onClick={() => run('confirm', () => updateAppointmentFields(a, { status: 'Confirmed' }), 'Booking confirmed.')}
-                className="px-4 py-2 border border-primary text-primary text-sm font-semibold rounded-md disabled:opacity-60"
-              >
-                Confirm
-              </button>
-            )}
-            {isActive(a) && (
-              <button type="button" onClick={() => setConfirmingCancel(true)} className="px-2 py-2 text-sm text-red-700 hover:text-red-800 underline underline-offset-4">
-                Cancel booking
-              </button>
-            )}
-            {!isActive(a) && (
-              <button
-                type="button"
-                disabled={saving !== null}
-                onClick={() => run('reopen', () => reopenAppointment(a, maxPerSlot), 'Booking reopened as confirmed.')}
-                className="px-4 py-2 border border-line text-ink text-sm rounded-md hover:border-primary disabled:opacity-60"
-              >
-                Reopen as confirmed
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={saving !== null}
+                  onClick={() => run('confirm', () => approveAppointment(a), 'Booking approved. Confirmation email sent.')}
+                  className="px-4 py-2 border border-primary text-primary text-sm font-semibold rounded-md disabled:opacity-60"
+                >
+                  {saving === 'confirm' && <Loader2 className="w-3.5 h-3.5 animate-spin inline mr-1" />}
+                  Approve
+                </button>
+                <button type="button" onClick={() => setConfirmingCancel(true)} className="px-2 py-2 text-sm text-red-700 hover:text-red-800 underline underline-offset-4">
+                  Cancel booking
+                </button>
+              </>
             )}
           </div>
         )}
@@ -754,11 +788,16 @@ const Settings: React.FC<SettingsProps> = ({ doctor, onDoctorUpdated, adminEmail
   const [photoState, setPhotoState] = useState<FormState>(idle);
   const [defaultLink, setDefaultLink] = useState('');
   const [linkState, setLinkState] = useState<FormState>(idle);
+  const [doctorPhone, setDoctorPhone] = useState('');
+  const [doctorPhoneState, setDoctorPhoneState] = useState<FormState>(idle);
 
   useEffect(() => {
     getDefaultMeetingLink()
       .then(setDefaultLink)
       .catch(err => setLinkState(failure(err, 'The current link could not be loaded.')));
+    getDoctorWhatsapp()
+      .then(setDoctorPhone)
+      .catch(() => {});
   }, []);
 
   const uploadPhoto = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -797,6 +836,23 @@ const Settings: React.FC<SettingsProps> = ({ doctor, onDoctorUpdated, adminEmail
       setLinkState({ busy: false, message: 'Saved. New bookings will use this link.', error: false });
     } catch (err) {
       setLinkState(failure(err, 'The link could not be saved.'));
+    }
+  };
+
+  const saveDoctorPhone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const digits = doctorPhone.replace(/\D/g, '');
+    const tenDigit = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
+    if (digits && (tenDigit.length !== 10 || !/^[6-9]/.test(tenDigit))) {
+      setDoctorPhoneState({ busy: false, message: 'Enter a valid 10-digit Indian mobile number (starts with 6–9).', error: true });
+      return;
+    }
+    setDoctorPhoneState({ busy: true, message: '', error: false });
+    try {
+      await setDoctorWhatsapp(digits);
+      setDoctorPhoneState({ busy: false, message: digits ? 'Saved. Doctor alerts will go to this number.' : 'Cleared. Falling back to the configured default.', error: false });
+    } catch (err) {
+      setDoctorPhoneState(failure(err, 'Could not save the number.'));
     }
   };
 
@@ -841,6 +897,33 @@ const Settings: React.FC<SettingsProps> = ({ doctor, onDoctorUpdated, adminEmail
           </button>
           {linkState.message && (
             <p className={`mt-2 text-sm ${linkState.error ? 'text-red-700' : 'text-primary'}`}>{linkState.message}</p>
+          )}
+        </div>
+      </form>
+
+      <form onSubmit={saveDoctorPhone} className={section}>
+        <div className="md:col-span-4">
+          <h2 className="text-xl text-ink">Doctor WhatsApp alert number</h2>
+          <p className="mt-1 text-sm text-ink-soft">New booking alerts are sent to this WhatsApp number. Leave empty to use the default number already configured.</p>
+        </div>
+        <div className="md:col-span-8 max-w-lg">
+          <label htmlFor="doctor-phone" className={labelClass}>WhatsApp number (10 digits)</label>
+          <input
+            id="doctor-phone"
+            type="text"
+            inputMode="numeric"
+            maxLength={13}
+            placeholder="e.g. 9876543210"
+            value={doctorPhone}
+            onChange={e => setDoctorPhone(e.target.value.replace(/\D/g, ''))}
+            className={inputClass}
+          />
+          <button type="submit" disabled={doctorPhoneState.busy} className="mt-3 inline-flex items-center gap-1.5 bg-primary hover:bg-primary-deep text-paper text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60">
+            {doctorPhoneState.busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            Save number
+          </button>
+          {doctorPhoneState.message && (
+            <p className={`mt-2 text-sm ${doctorPhoneState.error ? 'text-red-700' : 'text-primary'}`}>{doctorPhoneState.message}</p>
           )}
         </div>
       </form>
