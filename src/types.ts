@@ -147,6 +147,16 @@ export interface Testimonial {
   date: string;
 }
 
+/** A review from the clinic's Google Business Profile, as shown on the site (server/googleReviews.ts). */
+export interface GoogleReview {
+  id: string;
+  name: string;
+  rating: number;
+  text: string;
+  photoUrl?: string;
+  date: string;
+}
+
 export interface GalleryItem {
   id: string;
   title: string;

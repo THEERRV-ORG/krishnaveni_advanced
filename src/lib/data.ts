@@ -13,7 +13,7 @@ import {
   Timestamp,
 } from 'firebase/firestore/lite';
 import { db, isFirebaseConfigured } from './firebase';
-import type { Appointment, AppointmentStatus, ClinicInfo, Doctor, FAQItem, Service, Testimonial, TimeSlot } from '../types';
+import type { Appointment, AppointmentStatus, ClinicInfo, Doctor, FAQItem, GoogleReview, Service, Testimonial, TimeSlot } from '../types';
 import {
   INITIAL_CLINIC_INFO,
   INITIAL_DOCTOR,
@@ -91,13 +91,13 @@ export async function getSiteContent(): Promise<SiteContent> {
   };
 }
 
-/** Fetches Google reviews from the server-side cache endpoint. */
-export async function getGoogleReviews(): Promise<Testimonial[]> {
+/** The clinic's good Google reviews (4 stars or more, with text), from the server's endpoint. */
+export async function getGoogleReviews(): Promise<GoogleReview[]> {
   try {
     const res = await fetch('/api/google-reviews');
     if (!res.ok) return [];
     const data: unknown = await res.json();
-    return Array.isArray(data) ? (data as Testimonial[]) : [];
+    return Array.isArray(data) ? (data as GoogleReview[]) : [];
   } catch {
     return [];
   }

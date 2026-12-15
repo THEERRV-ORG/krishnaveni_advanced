@@ -2,14 +2,27 @@ import 'dotenv/config';
 import http from 'node:http';
 import crypto from 'node:crypto';
 
-// One-time setup: the clinic's Google account signs in and allows the site to manage calendar events.
-// Prints a refresh token to put in .env as GOOGLE_REFRESH_TOKEN. Run it on your own computer:
-//   npx tsx scripts/google-calendar-auth.ts
+// One-time setup: the clinic's Google account signs in and allows the site to use one Google service.
+// Prints a refresh token to put in .env. Run it on your own computer:
+//   npx tsx scripts/google-calendar-auth.ts            calendar events  -> GOOGLE_REFRESH_TOKEN
+//   npx tsx scripts/google-calendar-auth.ts reviews    Business Profile reviews -> GOOGLE_BUSINESS_REFRESH_TOKEN
 // It needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env (an OAuth client of type "Desktop app").
+// For reviews, sign in with the Google account that owns or manages the clinic's Business Profile.
 
 const { GOOGLE_CLIENT_ID: clientId, GOOGLE_CLIENT_SECRET: clientSecret } = process.env;
 if (!clientId || !clientSecret) {
   console.error('Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env first.');
+  process.exit(1);
+}
+
+const purpose = process.argv[2] ?? 'calendar';
+const PURPOSES: Record<string, { scope: string; variable: string }> = {
+  calendar: { scope: 'https://www.googleapis.com/auth/calendar.events', variable: 'GOOGLE_REFRESH_TOKEN' },
+  reviews: { scope: 'https://www.googleapis.com/auth/business.manage', variable: 'GOOGLE_BUSINESS_REFRESH_TOKEN' },
+};
+const target = PURPOSES[purpose];
+if (!target) {
+  console.error(`Unknown purpose "${purpose}". Use "calendar" or "reviews".`);
   process.exit(1);
 }
 
@@ -21,7 +34,7 @@ const authUrl = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchP
   client_id: clientId,
   redirect_uri: redirectUri,
   response_type: 'code',
-  scope: 'https://www.googleapis.com/auth/calendar.events',
+  scope: target.scope,
   access_type: 'offline',
   prompt: 'consent', // makes Google always return a refresh token
   state,
@@ -56,7 +69,7 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(200, { 'Content-Type': 'text/plain' }).end('Done. You can close this tab and go back to the terminal.');
   console.log('\nAdd this line to .env (and to your hosting settings). Keep it secret:\n');
-  console.log(`GOOGLE_REFRESH_TOKEN=${tokens.refresh_token}\n`);
+  console.log(`${target.variable}=${tokens.refresh_token}\n`);
   server.close();
   process.exit(0);
 });
