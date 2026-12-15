@@ -105,6 +105,7 @@ export interface Appointment {
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   meetingLink?: string; // Google Meet or Zoom link
+  calendarEventId?: string; // The booking's event in the clinic's Google Calendar
   meetingPassword?: string;
   invoiceNumber: string;
   createdAt: string;

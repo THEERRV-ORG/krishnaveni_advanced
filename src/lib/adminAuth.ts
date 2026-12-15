@@ -46,6 +46,13 @@ export async function signInWithGoogle(): Promise<User | null> {
   }
 }
 
+/** The signed-in admin's Firebase ID token, sent to the admin-only server routes. */
+export async function adminIdToken(): Promise<string> {
+  const user = isFirebaseConfigured ? auth().currentUser : null;
+  if (!user) throw new Error('Not signed in.');
+  return user.getIdToken();
+}
+
 export async function signOutAdmin(): Promise<void> {
   if (isFirebaseConfigured) await signOut(auth());
 }

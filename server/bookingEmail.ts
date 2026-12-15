@@ -2,11 +2,21 @@ import nodemailer from 'nodemailer';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore/lite';
 import type { Appointment, ClinicInfo } from '../src/types.js';
 import { INITIAL_CLINIC_INFO } from '../src/data/initialData.js';
-import { whatsappLink } from '../src/utils/whatsapp.js';
 import { serverFirestore } from './firestore.js';
 
 // Same format as firestore.rules accepts.
 const BOOKING_ID = /^APT-\d{4}-[A-HJ-NP-Z2-9]{6}$/;
+
+/**
+ * The two emails mirror two of the WhatsApp messages (server/whatsappMsg91.ts), word for word:
+ *   pending   -> "New Booking Request", to the doctor, when a patient asks for a time
+ *   confirmed -> "Appointment Confirmed", to the patient, when an admin approves it
+ */
+export type BookingEmailEvent = 'pending' | 'confirmed';
+
+// The booking status each event requires. Keep in step with firestore.rules (statusForEvent).
+const STATUS_FOR_EVENT: Record<BookingEmailEvent, string> = { pending: 'Pending', confirmed: 'Confirmed' };
+
 export interface BookingEmailResult {
   status: number;
   message: string;
@@ -34,13 +44,24 @@ function smtpConfig(): SmtpConfig | null {
   };
 }
 
+/** The public address of the site, for the buttons in the emails. Empty when it is not known. */
+function siteUrl(): string {
+  const configured = process.env.SITE_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const vercel = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  return vercel ? `https://${vercel}` : '';
+}
+
 /**
- * Emails the patient their confirmation and the clinic a new-booking alert.
+ * Sends the email for one booking event, at most once.
  * The booking is read from Firestore, never taken from the request.
  */
-export async function sendBookingEmails(bookingId: unknown): Promise<BookingEmailResult> {
+export async function sendBookingEmails(bookingId: unknown, event: unknown): Promise<BookingEmailResult> {
   if (typeof bookingId !== 'string' || !BOOKING_ID.test(bookingId)) {
     return { status: 400, message: 'Invalid booking ID.' };
+  }
+  if (event !== 'pending' && event !== 'confirmed') {
+    return { status: 400, message: "Invalid event. Must be pending or confirmed." };
   }
   const smtp = smtpConfig();
   if (!smtp) return { status: 503, message: 'Email is not set up on the server.' };
@@ -50,17 +71,19 @@ export async function sendBookingEmails(bookingId: unknown): Promise<BookingEmai
   const snap = await getDoc(doc(store, 'appointments', bookingId));
   if (!snap.exists()) return { status: 404, message: 'No booking has that ID.' };
   const apt = snap.data() as Appointment;
-  // Only an approved booking is emailed (firestore.rules enforces the same).
-  if (apt.status !== 'Confirmed') return { status: 409, message: 'That booking has not been approved.' };
+  // The event must match what has actually happened to the booking (firestore.rules enforces the same).
+  if (apt.status !== STATUS_FOR_EVENT[event]) {
+    return { status: 409, message: `Booking is not ${STATUS_FOR_EVENT[event].toLowerCase()}, so '${event}' was not sent.` };
+  }
 
-  // A marker document per booking that can only be created once (see firestore.rules),
-  // so a booking is emailed at most once however often this is called.
+  // A marker document per booking and event that can only be created once (see firestore.rules),
+  // so each email is sent at most once however often this is called.
   try {
-    await setDoc(doc(store, 'bookingEmails', bookingId), { sentAt: serverTimestamp() });
+    await setDoc(doc(store, 'bookingEmails', `${bookingId}_${event}`), { sentAt: serverTimestamp() });
   } catch (err) {
     if ((err as { code?: string }).code === 'permission-denied') {
-      console.warn(`[booking-email] ${bookingId}: marker refused. Already emailed, or firestore.rules not deployed.`);
-      return { status: 409, message: 'Emails for this booking were already sent.' };
+      console.warn(`[booking-email] ${bookingId}_${event}: marker refused. Already emailed, or firestore.rules not deployed.`);
+      return { status: 409, message: 'This email was already sent.' };
     }
     throw err;
   }
@@ -73,19 +96,17 @@ export async function sendBookingEmails(bookingId: unknown): Promise<BookingEmai
     auth: { user: smtp.user, pass: smtp.pass },
   });
 
-  const patient = renderPatientEmail(apt, clinic);
-  const owner = renderClinicEmail(apt);
-  const [toPatient, toClinic] = await Promise.allSettled([
-    transport.sendMail({ from: smtp.from, to: apt.patientEmail, replyTo: clinic.email, ...patient }),
-    transport.sendMail({ from: smtp.from, to: smtp.notify, replyTo: apt.patientEmail, ...owner }),
-  ]);
-  if (toPatient.status === 'rejected') console.error(`[booking-email] patient email for ${bookingId} failed:`, toPatient.reason);
-  if (toClinic.status === 'rejected') console.error(`[booking-email] clinic email for ${bookingId} failed:`, toClinic.reason);
-
-  if (toPatient.status === 'rejected' && toClinic.status === 'rejected') {
-    return { status: 502, message: 'The emails could not be sent.' };
+  try {
+    if (event === 'pending') {
+      await transport.sendMail({ from: smtp.from, to: smtp.notify, replyTo: apt.patientEmail, ...renderDoctorEmail(apt, siteUrl()) });
+    } else {
+      await transport.sendMail({ from: smtp.from, to: apt.patientEmail, replyTo: clinic.email, ...renderPatientEmail(apt, clinic, siteUrl()) });
+    }
+  } catch (err) {
+    console.error(`[booking-email] ${bookingId}_${event} failed:`, err);
+    return { status: 502, message: 'The email could not be sent.' };
   }
-  return { status: 200, message: 'Emails sent.' };
+  return { status: 200, message: 'Email sent.' };
 }
 
 // ---------------------------------------------------------------- templates
@@ -107,22 +128,6 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function longDate(iso: string): string {
-  const date = new Date(`${iso}T00:00:00Z`);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-}
-
-function rows(items: [string, string][]): string {
-  return items
-    .map(([label, value]) => `
-      <tr>
-        <td style="padding:8px 0;color:#74849a;font-size:14px;vertical-align:top;width:150px">${escapeHtml(label)}</td>
-        <td style="padding:8px 0;color:#14233a;font-size:14px;white-space:pre-line">${escapeHtml(value)}</td>
-      </tr>`)
-    .join('');
-}
-
 function layout(heading: string, body: string): string {
   return `<!doctype html>
 <html><body style="margin:0;padding:24px;background:#f5f8f9;font-family:Arial,Helvetica,sans-serif;color:#14233a">
@@ -139,75 +144,79 @@ function layout(heading: string, body: string): string {
 </body></html>`;
 }
 
-export function renderPatientEmail(apt: Appointment, clinic: ClinicInfo): RenderedEmail {
-  const date = longDate(apt.date);
-  const reportsLink = whatsappLink(clinic.whatsapp, `Hello Dr. Tejaswini, I am sending my reports for booking ${apt.id}.`);
-  const changeLink = whatsappLink(clinic.whatsapp, `Hello, I would like to cancel or reschedule booking ${apt.id} on ${apt.date} at ${apt.timeSlot}.`);
-  const details: [string, string][] = [
-    ['Booking ID', apt.id],
-    ['Date', date],
-    ['Time', `${apt.timeSlot} (45 minutes)`],
-    ['With', DOCTOR],
-  ];
+const paragraph = (text: string) =>
+  `<p style="margin:0 0 16px;font-size:15px;line-height:1.6;white-space:pre-line">${escapeHtml(text)}</p>`;
 
-  const html = layout('Your consultation is booked', `
-    <p style="margin:0 0 16px;font-size:15px;line-height:1.6">Dear ${escapeHtml(apt.patientName)},</p>
-    <p style="margin:0 0 16px;font-size:15px;line-height:1.6">Your online physiotherapy consultation with ${DOCTOR} is booked. Keep your booking ID: you'll need it to track or change the booking.</p>
-    <table style="width:100%;border-collapse:collapse;border-top:1px solid #d3dee3;border-bottom:1px solid #d3dee3;margin:0 0 20px">${rows(details)}</table>
-    ${apt.meetingLink ? `
-    <p style="margin:0 0 6px"><a href="${escapeHtml(apt.meetingLink)}" style="display:inline-block;background:#0048a8;color:#ffffff;text-decoration:none;font-weight:bold;font-size:15px;padding:12px 22px;border-radius:6px">Join the consultation</a></p>
-    <p style="margin:0 0 20px;font-size:13px;color:#74849a">Join five minutes before your time. Link: <a href="${escapeHtml(apt.meetingLink)}" style="color:#0048a8;word-break:break-all">${escapeHtml(apt.meetingLink)}</a></p>` : ''}
-    <p style="margin:0 0 8px;font-size:15px;font-weight:bold">What to have ready</p>
-    <ul style="margin:0 0 20px;padding-left:20px;font-size:14px;line-height:1.7">
-      <li>Loose, comfortable clothing</li>
-      <li>A clear space about two metres long</li>
-      <li>Phone or laptop propped up so your whole body is in view</li>
-      <li>Your scans or reports, if you have them</li>
-    </ul>
-    <p style="margin:0 0 12px;font-size:14px;line-height:1.6">Have scans, X-rays or reports? <a href="${escapeHtml(reportsLink)}" style="color:#0048a8">Send them on WhatsApp</a> with your booking ID before the consultation.</p>
-    <p style="margin:0;font-size:14px;line-height:1.6">Need to cancel or change the time? <a href="${escapeHtml(changeLink)}" style="color:#0048a8">Message us on WhatsApp</a> or call ${escapeHtml(clinic.phone)}.</p>`);
+// The lines of details, one per line, as in the WhatsApp message.
+const detailLines = (lines: string[]) =>
+  `<p style="margin:0 0 16px;font-size:15px;line-height:1.8;white-space:pre-line">${lines.map(escapeHtml).join('<br>')}</p>`;
 
-  const text = [
-    `Dear ${apt.patientName},`,
-    '',
-    `Your online physiotherapy consultation with ${DOCTOR} is booked.`,
-    '',
-    ...details.map(([label, value]) => `${label}: ${value}`),
-    ...(apt.meetingLink ? [`Consultation link: ${apt.meetingLink}`, 'Join five minutes before your time.'] : []),
-    '',
-    'Have scans or reports? Send them on WhatsApp with your booking ID before the consultation.',
-    `To cancel or change the time, message us on WhatsApp or call ${clinic.phone}.`,
-    '',
-    clinic.name,
-  ].join('\n');
-
-  return { subject: `Booking confirmed: ${date}, ${apt.timeSlot}`, html, text };
+function buttons(items: { label: string; href: string }[]): string {
+  const links = items.filter(item => item.href);
+  if (links.length === 0) return '';
+  return `<p style="margin:20px 0 0">${links
+    .map(
+      item =>
+        `<a href="${escapeHtml(item.href)}" style="display:inline-block;margin:0 8px 8px 0;border:1px solid #0048a8;color:#0048a8;text-decoration:none;font-weight:bold;font-size:14px;padding:10px 18px;border-radius:6px">${escapeHtml(item.label)}</a>`,
+    )
+    .join('')}</p>`;
 }
 
-export function renderClinicEmail(apt: Appointment): RenderedEmail {
-  const date = longDate(apt.date);
-  const details: [string, string][] = [
-    ['Booking ID', apt.id],
-    ['When', `${date}, ${apt.timeSlot}`],
-    ['Patient', apt.patientName],
-    ['Age and gender', [apt.patientAge, apt.patientGender].filter(Boolean).join(' · ') || '—'],
-    ['Phone', `+91 ${apt.patientPhone}`],
-    ['Email', apt.patientEmail],
-    ['City', apt.patientAddress && apt.patientAddress !== 'N/A' ? apt.patientAddress : '—'],
-    ['Complaint', apt.problemDescription || '—'],
-    ['Consultation link', apt.meetingLink || '—'],
+/** "Appointment Confirmed": to the patient when an admin approves the booking. */
+export function renderPatientEmail(apt: Appointment, clinic: ClinicInfo, site: string): RenderedEmail {
+  const heading = 'Appointment Confirmed';
+  const greeting = `Hello ${apt.patientName} , your online consultation at Krishnaveni Physio and Rehab is confirmed!`;
+  const details = [
+    `📅 Date: ${apt.date}`,
+    `🕐 Time: ${apt.timeSlot}`,
+    `👩‍⚕️ Doctor: ${DOCTOR}`,
+    `🔗 Google Meet: ${apt.meetingLink || ''}`,
+    `🔖 Booking ID: ${apt.id}`,
   ];
-  const patientWhatsapp = whatsappLink(`91${apt.patientPhone}`, `Hello ${apt.patientName}, this is Krishnaveni Advanced Physiotherapy about your booking ${apt.id}.`);
+  const note = 'Please keep your reports ready and join 5 minutes before your appointment.';
+  const change = 'To reschedule or change your appointment, simply reply to this message or give us a call.';
+  const footer = 'Krishnaveni Advanced Physiotherapy';
+  const callHref = `tel:${clinic.phone.replace(/[^\d+]/g, '')}`;
+  const trackHref = site ? `${site}/track?track=${encodeURIComponent(apt.id)}` : '';
 
-  const html = layout(`New booking: ${apt.patientName}`, `
-    <table style="width:100%;border-collapse:collapse;border-top:1px solid #d3dee3;border-bottom:1px solid #d3dee3;margin:0 0 20px">${rows(details)}</table>
-    <p style="margin:0;font-size:14px;line-height:1.6">
-      <a href="${escapeHtml(patientWhatsapp)}" style="color:#0048a8">WhatsApp the patient</a> ·
-      <a href="tel:+91${escapeHtml(apt.patientPhone)}" style="color:#0048a8">Call</a> ·
-      Reply to this email to write to them.
-    </p>`);
+  const html = layout(
+    heading,
+    paragraph(greeting) +
+      detailLines(details) +
+      paragraph(note) +
+      paragraph(change) +
+      paragraph(footer) +
+      buttons([{ label: 'Call', href: callHref }, { label: 'Track Booking', href: trackHref }]),
+  );
+  const text = [heading, greeting, '', ...details, '', note, '', change, '', footer, '', `Call: ${clinic.phone}`, ...(trackHref ? [`Track Booking: ${trackHref}`] : [])].join('\n');
+  return { subject: heading, html, text };
+}
 
-  const text = [`New booking: ${apt.patientName}`, '', ...details.map(([label, value]) => `${label}: ${value}`)].join('\n');
+/** "New Booking Request": to the doctor when a patient asks for a time. */
+export function renderDoctorEmail(apt: Appointment, site: string): RenderedEmail {
+  const heading = 'New Booking Request';
+  const greeting = `Hi ${DOCTOR} , you have received a new booking request 🔔`;
+  const details = [
+    `👤 Patient: ${apt.patientName} | ${apt.patientAge ? String(apt.patientAge) : '—'} , ${apt.patientGender || '—'}`,
+    `📅 Date: ${apt.date}`,
+    `🕐 Time: ${apt.timeSlot}`,
+    `📞 Phone: ${apt.patientPhone}`,
+    `📧 Email: ${apt.patientEmail}`,
+    `🩺 Complaint: ${apt.problemDescription || '—'}`,
+    `🔖 Booking ID: ${apt.id}`,
+  ];
+  const note = 'Please log in to the admin panel to approve or reject this appointment.';
+  const footer = 'Krishnaveni Physio and Rehab';
+  const adminHref = site ? `${site}/#admin` : '';
 
-  return { subject: `New booking: ${apt.patientName}, ${date} ${apt.timeSlot}`, html, text };
+  const html = layout(
+    heading,
+    paragraph(greeting) +
+      detailLines(details) +
+      paragraph(note) +
+      paragraph(footer) +
+      buttons([{ label: 'Open Admin Panel', href: adminHref }, { label: 'View Website', href: site }]),
+  );
+  const text = [heading, greeting, '', ...details, '', note, '', footer, '', ...(site ? [`Open Admin Panel: ${adminHref}`, `View Website: ${site}`] : [])].join('\n');
+  return { subject: heading, html, text };
 }

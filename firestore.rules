@@ -87,8 +87,9 @@ service cloud.firestore {
 
       allow update: if isAdmin()
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['status', 'cancellationReason', 'meetingLink', 'holdId'])
+             .hasOnly(['status', 'cancellationReason', 'meetingLink', 'holdId', 'calendarEventId'])
         && request.resource.data.status in ['Confirmed', 'Pending', 'Completed', 'Cancelled']
+        && shortString(request.resource.data.get('calendarEventId', ''), 200)
         && shortString(request.resource.data.get('cancellationReason', ''), 300)
         && request.resource.data.meetingLink is string
         && request.resource.data.meetingLink.matches('^https://.*');
@@ -97,15 +98,18 @@ service cloud.firestore {
     }
 
     // ---------- booking emails ----------
-    // The server creates one marker per booking before emailing it (server/bookingEmail.ts).
-    // A marker can only be created once, and only while the booking is Confirmed (an admin
-    // approved it), so the email endpoint cannot be used to send the same booking's emails
-    // twice or to email a booking that has not been approved.
-    match /bookingEmails/{bookingId} {
+    // The server creates one marker per booking and event before sending the email (server/bookingEmail.ts).
+    // The ID is {bookingId}_{event}: "pending" is the doctor's new-request email, "confirmed" is the
+    // patient's confirmation. A marker can only be created once, and only while the booking's status
+    // matches the event, so the email endpoint cannot be used to send the same email twice or an
+    // email for something that has not happened (for example "confirmed" for a pending booking).
+    match /bookingEmails/{markerId} {
       allow create: if request.resource.data.keys().hasOnly(['sentAt'])
         && request.resource.data.sentAt == request.time
-        && exists(/databases/$(database)/documents/appointments/$(bookingId))
-        && get(/databases/$(database)/documents/appointments/$(bookingId)).data.status == 'Confirmed';
+        && markerId.matches('^APT-[0-9]{4}-[A-HJ-NP-Z2-9]{6}_(pending|confirmed)$')
+        && exists(/databases/$(database)/documents/appointments/$(markerId.split('_')[0]))
+        && get(/databases/$(database)/documents/appointments/$(markerId.split('_')[0])).data.status
+             == statusForEvent(markerId.split('_')[1]);
       allow read: if isAdmin();
       allow update, delete: if false;
     }

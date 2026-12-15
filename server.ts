@@ -8,6 +8,7 @@ import { routeForPath } from './src/routes.js';
 import { HEAD_PLACEHOLDER, renderHead, renderRobots, renderSitemap, siteUrlFor } from './seo.js';
 import { getSeoContent } from './server/siteContent.js';
 import { sendBookingEmails } from './server/bookingEmail.js';
+import { handleCalendarRequest } from './server/calendarEvents.js';
 import { sendWhatsAppNotifications, type WhatsAppEvent } from './server/whatsappMsg91.js';
 import { renderClientConfig } from './server/clientConfig.js';
 import { getGoogleReviews, syncGoogleReviews } from './server/googleReviews.js';
@@ -41,7 +42,7 @@ app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 // The same route is a Vercel Function in api/booking-email.ts.
 app.post('/api/booking-email', async (req, res) => {
   try {
-    const { status, message } = await sendBookingEmails(req.body?.bookingId);
+    const { status, message } = await sendBookingEmails(req.body?.bookingId, req.body?.event);
     res.status(status).json({ message });
   } catch (err) {
     console.error('[booking-email]', err);
@@ -63,6 +64,18 @@ app.post('/api/whatsapp-notify', async (req, res) => {
   } catch (err) {
     console.error('[whatsapp-notify]', err);
     res.status(500).json({ message: 'WhatsApp notification could not be sent.' });
+  }
+});
+
+// ================= GOOGLE CALENDAR (admin only) =================
+// The same route is a Vercel Function in api/calendar-event.ts.
+app.post('/api/calendar-event', async (req, res) => {
+  try {
+    const { status, body } = await handleCalendarRequest(req.get('authorization'), req.body);
+    res.status(status).json(body);
+  } catch (err) {
+    console.error('[calendar-event]', err);
+    res.status(502).json({ message: 'The calendar could not be updated.' });
   }
 });
 

@@ -616,6 +616,8 @@ interface AppointmentDetailProps {
 
 const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, onBack, onUpdated, maxPerSlot }) => {
   const [meetLink, setMeetLink] = useState(a.meetingLink || '');
+  // Approving creates this booking's own Meet link; show it instead of the old one.
+  useEffect(() => setMeetLink(a.meetingLink || ''), [a.meetingLink]);
   const [saving, setSaving] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');

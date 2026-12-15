@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -210,6 +211,7 @@ export async function createBooking(input: BookingInput, content: SiteContent): 
     try {
       await batch.commit();
       const appointment = toAppointment({ ...record, createdAt: new Date().toISOString() });
+      requestBookingEmails(id, 'pending');
       requestWhatsAppNotify(id, 'pending');
       return appointment;
     } catch (err: any) {
@@ -223,12 +225,15 @@ export async function createBooking(input: BookingInput, content: SiteContent): 
   throw new BookingError('That time was just booked by someone else. Choose another.');
 }
 
-/** Asks the server to email the patient and the clinic. Never throws: the booking is already saved. */
-export function requestBookingEmails(bookingId: string): void {
+/**
+ * Asks the server to send the email for a booking event: 'pending' emails the doctor the new request,
+ * 'confirmed' emails the patient. Never throws: the booking is already saved.
+ */
+export function requestBookingEmails(bookingId: string, event: 'pending' | 'confirmed'): void {
   fetch('/api/booking-email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bookingId }),
+    body: JSON.stringify({ bookingId, event }),
     keepalive: true,
   })
     .then(res => {
@@ -252,11 +257,55 @@ function requestWhatsAppNotify(bookingId: string, event: 'pending' | 'confirmed'
 }
 
 /** Approve a pending booking: sets status to Confirmed and triggers confirmation emails + WhatsApp. */
+interface CalendarEventInfo {
+  eventId: string;
+  meetingLink: string;
+}
+
+/** Calls the admin-only calendar route (server/calendarEvents.ts) with the signed-in admin's token. */
+async function callCalendar(action: 'create' | 'delete', bookingId: string): Promise<{ status: number; data: Record<string, any> }> {
+  // Loaded on demand so the public site does not download the sign-in code.
+  const { adminIdToken } = await import('./adminAuth');
+  const res = await fetch('/api/calendar-event', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await adminIdToken()}` },
+    body: JSON.stringify({ action, bookingId }),
+  });
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+/**
+ * Adds the booking to the clinic's Google Calendar with its own Meet link.
+ * Returns null while Google Calendar is not set up on the server, so the booking keeps the clinic's default link.
+ */
+async function createCalendarEvent(bookingId: string): Promise<CalendarEventInfo | null> {
+  const { status, data } = await callCalendar('create', bookingId);
+  if (status === 200 && data.eventId && data.meetingLink) return { eventId: data.eventId, meetingLink: data.meetingLink };
+  if (status === 503 && data.code === 'not-configured') return null;
+  throw new BookingError(data.message || 'The calendar event could not be created. Try again.');
+}
+
+/** Removes the booking's calendar event. True when it is gone, false when that could not be done. */
+async function removeCalendarEvent(bookingId: string): Promise<boolean> {
+  try {
+    return (await callCalendar('delete', bookingId)).status === 200;
+  } catch (err) {
+    console.warn('The calendar event could not be removed.', err);
+    return false;
+  }
+}
+
 export async function approveAppointment(apt: Appointment): Promise<Appointment> {
-  await setDoc(doc(db(), 'appointments', apt.id), { status: 'Confirmed' }, { merge: true });
-  requestBookingEmails(apt.id);
+  // The calendar event comes first: if Google fails the booking stays Pending and the admin can retry.
+  const calendar = await createCalendarEvent(apt.id);
+  const changes = calendar
+    ? { status: 'Confirmed', meetingLink: calendar.meetingLink, calendarEventId: calendar.eventId }
+    : { status: 'Confirmed' };
+  await setDoc(doc(db(), 'appointments', apt.id), changes, { merge: true });
+  // The messages go out after the link is saved, so they carry this booking's own link.
+  requestBookingEmails(apt.id, 'confirmed');
   requestWhatsAppNotify(apt.id, 'confirmed');
-  return { ...apt, status: 'Confirmed' };
+  return { ...apt, ...changes } as Appointment;
 }
 
 export async function getBookingById(id: string): Promise<Appointment | null> {
@@ -278,7 +327,7 @@ export async function listAppointments(): Promise<Appointment[]> {
 
 export async function updateAppointmentFields(
   apt: Appointment,
-  changes: { status?: AppointmentStatus; cancellationReason?: string; meetingLink?: string },
+  changes: { status?: AppointmentStatus; cancellationReason?: string; meetingLink?: string; calendarEventId?: string },
 ): Promise<Appointment> {
   await setDoc(doc(db(), 'appointments', apt.id), changes, { merge: true });
   return { ...apt, ...changes };
@@ -287,16 +336,40 @@ export async function updateAppointmentFields(
 /** Cancel and free the seat so someone else can book the time. */
 export async function cancelAppointment(apt: Appointment & { holdId?: string }, reason: string): Promise<Appointment> {
   const store = db();
+  // Take the event out of the calendar first. If that fails the cancellation still goes ahead,
+  // and the event id stays on the booking so the event can be found and removed later.
+  const eventRemoved = apt.calendarEventId ? await removeCalendarEvent(apt.id) : false;
   const batch = writeBatch(store);
-  batch.set(doc(store, 'appointments', apt.id), { status: 'Cancelled', cancellationReason: reason }, { merge: true });
+  batch.set(
+    doc(store, 'appointments', apt.id),
+    { status: 'Cancelled', cancellationReason: reason, ...(eventRemoved ? { calendarEventId: deleteField() } : {}) },
+    { merge: true },
+  );
   if (apt.holdId) batch.delete(doc(store, 'slotHolds', apt.holdId));
   await batch.commit();
   requestWhatsAppNotify(apt.id, 'cancelled');
-  return { ...apt, status: 'Cancelled', cancellationReason: reason };
+  const { calendarEventId, ...rest } = apt;
+  return { ...(eventRemoved ? rest : apt), status: 'Cancelled', cancellationReason: reason } as Appointment;
 }
 
 /** Put a cancelled or completed booking back to confirmed, taking a seat again if it gave one up. */
 export async function reopenAppointment(
+  apt: Appointment & { holdId?: string; slotId?: string },
+  maxPerSlot: number,
+): Promise<Appointment> {
+  const reopened = await reopenInFirestore(apt, maxPerSlot);
+  // Put the booking back in the calendar. The booking is already open again, so a calendar
+  // failure is only logged; the admin can still use the booking's existing link.
+  try {
+    const calendar = await createCalendarEvent(apt.id);
+    if (calendar) return await updateAppointmentFields(reopened, { meetingLink: calendar.meetingLink, calendarEventId: calendar.eventId });
+  } catch (err) {
+    console.warn('The reopened booking could not be added to the calendar.', err);
+  }
+  return reopened;
+}
+
+async function reopenInFirestore(
   apt: Appointment & { holdId?: string; slotId?: string },
   maxPerSlot: number,
 ): Promise<Appointment> {
