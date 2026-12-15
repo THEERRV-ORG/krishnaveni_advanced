@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer';
-import { Timestamp, doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore/lite';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore/lite';
 import type { Appointment, ClinicInfo } from '../src/types.js';
 import { INITIAL_CLINIC_INFO } from '../src/data/initialData.js';
 import { whatsappLink } from '../src/utils/whatsapp.js';
@@ -7,9 +7,6 @@ import { serverFirestore } from './firestore.js';
 
 // Same format as firestore.rules accepts.
 const BOOKING_ID = /^APT-\d{4}-[A-HJ-NP-Z2-9]{6}$/;
-// Only a booking made moments ago is emailed, so old bookings cannot be re-sent. Keep in step with firestore.rules.
-const MAX_AGE_MS = 15 * 60_000;
-
 export interface BookingEmailResult {
   status: number;
   message: string;
@@ -52,10 +49,9 @@ export async function sendBookingEmails(bookingId: unknown): Promise<BookingEmai
 
   const snap = await getDoc(doc(store, 'appointments', bookingId));
   if (!snap.exists()) return { status: 404, message: 'No booking has that ID.' };
-  const data = snap.data();
-  const apt = data as Appointment;
-  const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
-  if (Date.now() - createdAt > MAX_AGE_MS) return { status: 410, message: 'That booking is too old to email.' };
+  const apt = snap.data() as Appointment;
+  // Only an approved booking is emailed (firestore.rules enforces the same).
+  if (apt.status !== 'Confirmed') return { status: 409, message: 'That booking has not been approved.' };
 
   // A marker document per booking that can only be created once (see firestore.rules),
   // so a booking is emailed at most once however often this is called.

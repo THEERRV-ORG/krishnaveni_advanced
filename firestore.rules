@@ -98,16 +98,36 @@ service cloud.firestore {
 
     // ---------- booking emails ----------
     // The server creates one marker per booking before emailing it (server/bookingEmail.ts).
-    // A marker can only be created once, and only for a booking made in the last 15 minutes,
-    // so the email endpoint cannot be used to send the same booking's emails twice.
+    // A marker can only be created once, and only while the booking is Confirmed (an admin
+    // approved it), so the email endpoint cannot be used to send the same booking's emails
+    // twice or to email a booking that has not been approved.
     match /bookingEmails/{bookingId} {
       allow create: if request.resource.data.keys().hasOnly(['sentAt'])
         && request.resource.data.sentAt == request.time
         && exists(/databases/$(database)/documents/appointments/$(bookingId))
-        && get(/databases/$(database)/documents/appointments/$(bookingId)).data.createdAt
-             > request.time - duration.value(15, 'm');
+        && get(/databases/$(database)/documents/appointments/$(bookingId)).data.status == 'Confirmed';
       allow read: if isAdmin();
       allow update, delete: if false;
+    }
+
+    // ---------- WhatsApp notifications ----------
+    // The server creates one marker per booking and event before sending the WhatsApp message
+    // (server/whatsappMsg91.ts). The ID is {bookingId}_{event}. A marker can only be created once,
+    // and only while the booking's status matches the event, so a message cannot be repeated or
+    // sent for something that has not happened (for example "confirmed" for a pending booking).
+    match /whatsappMarkers/{markerId} {
+      allow create: if request.resource.data.keys().hasOnly(['sentAt'])
+        && request.resource.data.sentAt == request.time
+        && markerId.matches('^APT-[0-9]{4}-[A-HJ-NP-Z2-9]{6}_(pending|confirmed|cancelled)$')
+        && exists(/databases/$(database)/documents/appointments/$(markerId.split('_')[0]))
+        && get(/databases/$(database)/documents/appointments/$(markerId.split('_')[0])).data.status
+             == statusForEvent(markerId.split('_')[1]);
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    function statusForEvent(event) {
+      return event == 'pending' ? 'Pending' : (event == 'confirmed' ? 'Confirmed' : 'Cancelled');
     }
 
     function validBooking(bookingId, d) {
@@ -123,7 +143,8 @@ service cloud.firestore {
              'id', 'patientName', 'patientPhone', 'patientEmail', 'date', 'timeSlot', 'slotId',
              'status', 'amountPaid', 'paymentStatus', 'meetingLink', 'holdId', 'createdAt'])
         && d.id == bookingId
-        && d.status == 'Confirmed'
+        // Every booking starts as a request; only an admin can move it to Confirmed.
+        && d.status == 'Pending'
         && d.amountPaid == 0
         && d.paymentStatus == 'Pending'
         && d.createdAt == request.time

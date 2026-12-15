@@ -1,4 +1,4 @@
-import { Timestamp, doc, getDoc } from 'firebase/firestore/lite';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore/lite';
 import type { Appointment } from '../src/types.js';
 import { serverFirestore } from './firestore.js';
 
@@ -6,6 +6,13 @@ import { serverFirestore } from './firestore.js';
 const BOOKING_ID = /^APT-\d{4}-[A-HJ-NP-Z2-9]{6}$/;
 
 export type WhatsAppEvent = 'pending' | 'confirmed' | 'cancelled';
+
+// The booking status each event requires. Keep in step with firestore.rules (statusForEvent).
+const STATUS_FOR_EVENT: Record<WhatsAppEvent, string> = {
+  pending: 'Pending',
+  confirmed: 'Confirmed',
+  cancelled: 'Cancelled',
+};
 
 export interface WhatsAppNotifyResult {
   status: number;
@@ -111,19 +118,37 @@ export async function sendWhatsAppNotifications(
   const snap = await getDoc(doc(store, 'appointments', bookingId));
   if (!snap.exists()) return { status: 404, message: 'No booking has that ID.' };
 
-  const data = snap.data();
-  const apt = data as Appointment;
-  const createdAt = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : 0;
+  const apt = snap.data() as Appointment;
 
-  // Only allow sends for bookings made in the last 7 days.
-  const MAX_AGE_MS = 7 * 24 * 60 * 60_000;
-  if (Date.now() - createdAt > MAX_AGE_MS) {
-    return { status: 410, message: 'Booking is too old to notify.' };
+  // The event must match what has actually happened to the booking (firestore.rules enforces the same).
+  if (apt.status !== STATUS_FOR_EVENT[event]) {
+    return { status: 409, message: `Booking is not ${STATUS_FOR_EVENT[event].toLowerCase()}, so '${event}' was not sent.` };
+  }
+
+  const hasTemplate =
+    event === 'pending' ? Boolean(cfg.templatePending || cfg.templateDoctorAlert)
+    : event === 'confirmed' ? Boolean(cfg.templateConfirmed)
+    : Boolean(cfg.templateRejected);
+  if (!hasTemplate) {
+    return { status: 503, message: `No template configured for event '${event}'.` };
   }
 
   const patientPhone = normalisePhone(apt.patientPhone || '');
   if (!patientPhone || patientPhone.length < 10) {
     return { status: 422, message: 'Patient has no valid phone number.' };
+  }
+
+  // A marker document per booking and event that can only be created once (see firestore.rules),
+  // so each notification is sent at most once however often this is called. If the send then fails,
+  // it is not retried automatically.
+  try {
+    await setDoc(doc(store, 'whatsappMarkers', `${bookingId}_${event}`), { sentAt: serverTimestamp() });
+  } catch (err) {
+    if ((err as { code?: string }).code === 'permission-denied') {
+      console.warn(`[whatsapp-msg91] ${bookingId}_${event}: marker refused. Already sent, or firestore.rules not deployed.`);
+      return { status: 409, message: 'This notification was already sent.' };
+    }
+    throw err;
   }
 
   const results: boolean[] = [];
