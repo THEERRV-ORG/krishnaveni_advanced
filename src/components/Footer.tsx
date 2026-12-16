@@ -1,7 +1,7 @@
 import React from 'react';
 import { ArrowRight, ArrowUp, Mail, MessageCircle, Phone, Search } from 'lucide-react';
 import { ClinicInfo } from '../types';
-import { SECTION_ROUTES } from '../routes';
+import { LEGAL_ROUTES, SECTION_ROUTES } from '../routes';
 import { handleSectionLinkClick, navigateToSection } from '../navigation';
 import { whatsappLink } from '../utils/whatsapp';
 
@@ -93,6 +93,13 @@ export const Footer: React.FC<FooterProps> = ({ clinicInfo, onOpenBooking, onOpe
       <div className="border-t border-white/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-4 text-sm text-paper/55">
           <p>© {new Date().getFullYear()} {clinicInfo.name}. All rights reserved.</p>
+          <nav aria-label="Legal" className="flex flex-wrap gap-x-6 gap-y-2">
+            {LEGAL_ROUTES.map(page => (
+              <a key={page.path} href={page.path} className="hover:text-white transition-colors">
+                {page.label}
+              </a>
+            ))}
+          </nav>
           <a
             href="/"
             onClick={e => { e.preventDefault(); navigateToSection('/'); }}

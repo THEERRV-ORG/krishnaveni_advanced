@@ -4,7 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { routeForPath } from './src/routes.js';
+import { legalRouteForPath, routeForPath } from './src/routes.js';
 import { HEAD_PLACEHOLDER, renderHead, renderRobots, renderSitemap, siteUrlFor } from './seo.js';
 import { getSeoContent } from './server/siteContent.js';
 import { sendBookingEmails } from './server/bookingEmail.js';
@@ -1941,7 +1941,8 @@ function pageHandler(loadTemplate: HtmlTemplate): express.RequestHandler {
   return async (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();
 
-    const route = routeForPath(req.path);
+    const legal = legalRouteForPath(req.path);
+    const route = routeForPath(req.path) ?? legal;
     if (route && req.path !== route.path) {
       const query = req.originalUrl.slice(req.path.length);
       return res.redirect(301, route.path + query);
@@ -1949,7 +1950,8 @@ function pageHandler(loadTemplate: HtmlTemplate): express.RequestHandler {
 
     try {
       const { clinic, doctor, faqs } = await getSeoContent();
-      const head = renderHead({ siteUrl: siteUrlFor(req), clinic, doctor, faqs, notFound: !route }) + renderClientConfig();
+      const page = legal && { path: legal.path, title: legal.title, description: legal.description };
+      const head = renderHead({ siteUrl: siteUrlFor(req), clinic, doctor, faqs, notFound: !route, page }) + renderClientConfig();
       const html = (await loadTemplate(req)).replace(HEAD_PLACEHOLDER, head);
       res.status(route ? 200 : 404).type('html').send(html);
     } catch (err) {
