@@ -78,16 +78,21 @@ function meetLinkOf(event: GoogleEvent): string {
   return event.hangoutLink || event.conferenceData?.entryPoints?.find(e => e.entryPointType === 'video')?.uri || '';
 }
 
-// "10:00 AM" on "2026-12-20" -> local date-time strings for the event's start and end.
+// "10:00 AM - 10:45 AM" (or just "10:00 AM") on "2026-12-20" -> local date-time strings for the
+// event's start and end. Without an end time, the booking's duration is used.
 function eventTimes(apt: Appointment): { start: string; end: string } {
-  const slot = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(apt.timeSlot.trim());
+  const slot = /^(\d{1,2}):(\d{2})\s*(AM|PM)(?:\s*[-–—]\s*(\d{1,2}):(\d{2})\s*(AM|PM))?/i.exec(apt.timeSlot.trim());
   const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(apt.date);
   if (!slot || !day) throw new Error(`Cannot read the booking time "${apt.date} ${apt.timeSlot}".`);
-  let hours = Number(slot[1]) % 12;
-  if (slot[3].toUpperCase() === 'PM') hours += 12;
-  const startMs = Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]), hours, Number(slot[2]));
+  const at = (hour: string, minute: string, half: string) => {
+    const hours = (Number(hour) % 12) + (half.toUpperCase() === 'PM' ? 12 : 0);
+    return Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]), hours, Number(minute));
+  };
+  const startMs = at(slot[1], slot[2], slot[3]);
+  let endMs = slot[4] ? at(slot[4], slot[5], slot[6]) : 0;
+  if (endMs <= startMs) endMs = startMs + (apt.durationMinutes || 45) * 60_000;
   const local = (ms: number) => new Date(ms).toISOString().slice(0, 19); // no time-zone suffix: TIME_ZONE applies
-  return { start: local(startMs), end: local(startMs + (apt.durationMinutes || 45) * 60_000) };
+  return { start: local(startMs), end: local(endMs) };
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
