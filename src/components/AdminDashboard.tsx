@@ -624,13 +624,14 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
 
-  const run = async (key: string, action: () => Promise<Appointment>, message: string) => {
+  const run = async (key: string, action: () => Promise<Appointment>, message: string | ((result: Appointment) => string)) => {
     setSaving(key);
     setError('');
     setNotice('');
     try {
-      onUpdated(await action());
-      setNotice(message);
+      const result = await action();
+      onUpdated(result);
+      setNotice(typeof message === 'function' ? message(result) : message);
       setConfirmingCancel(false);
     } catch (err) {
       setError(adminErrorMessage(err, 'The change could not be saved. Try again.'));
@@ -720,30 +721,56 @@ const AppointmentDetail: React.FC<AppointmentDetailProps> = ({ appointment: a, o
 
         {confirmingCancel ? (
           <div className="space-y-3">
+            {a.status === 'Confirmed' && (
+              <p className="text-sm text-ink-soft">
+                This booking is confirmed. Cancelling frees the time, takes it out of the clinic calendar, and sends the patient a cancellation message on WhatsApp.
+              </p>
+            )}
             <label htmlFor="cancel-reason" className={labelClass}>Reason <span className="text-red-600">*</span></label>
             <input id="cancel-reason" type="text" value={cancelReason} onChange={e => setCancelReason(e.target.value)} placeholder="e.g. Patient asked to reschedule" className={`${inputClass} text-sm`} />
-            <button
-              type="button"
-              disabled={saving !== null || !cancelReason.trim()}
-              onClick={() => run('cancel', () => cancelAppointment(a, cancelReason.trim()), 'Booking cancelled. The time is free again.')}
-              className="inline-flex items-center gap-1.5 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
-            >
-              {saving === 'cancel' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              Cancel booking
-            </button>
+            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                disabled={saving !== null || !cancelReason.trim()}
+                onClick={() => run(
+                  'cancel',
+                  () => cancelAppointment(a, cancelReason.trim()),
+                  result => result.calendarEventId
+                    ? 'Booking cancelled and the time is free, but its calendar event could not be removed. Delete it in Google Calendar.'
+                    : 'Booking cancelled. The time is free again.',
+                )}
+                className="inline-flex items-center gap-1.5 bg-red-700 hover:bg-red-800 text-white text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
+              >
+                {saving === 'cancel' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Cancel booking
+              </button>
+              <button
+                type="button"
+                disabled={saving !== null}
+                onClick={() => setConfirmingCancel(false)}
+                className="text-sm text-ink-soft hover:text-ink underline underline-offset-4 disabled:opacity-60"
+              >
+                Keep booking
+              </button>
+            </div>
           </div>
         ) : (
           <div className="flex flex-wrap gap-3">
             {a.status === 'Confirmed' && (
-              <button
-                type="button"
-                disabled={saving !== null}
-                onClick={() => run('complete', () => updateAppointmentFields(a, { status: 'Completed' }), 'Marked as completed.')}
-                className="inline-flex items-center gap-1.5 bg-primary hover:bg-primary-deep text-paper text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
-              >
-                {saving === 'complete' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Mark completed
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={saving !== null}
+                  onClick={() => run('complete', () => updateAppointmentFields(a, { status: 'Completed' }), 'Marked as completed.')}
+                  className="inline-flex items-center gap-1.5 bg-primary hover:bg-primary-deep text-paper text-sm font-semibold px-4 py-2 rounded-md disabled:opacity-60"
+                >
+                  {saving === 'complete' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Mark completed
+                </button>
+                <button type="button" onClick={() => setConfirmingCancel(true)} className="px-2 py-2 text-sm text-red-700 hover:text-red-800 underline underline-offset-4">
+                  Cancel booking
+                </button>
+              </>
             )}
             {a.status === 'Pending' && (
               <>
